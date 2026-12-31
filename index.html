@@ -212,7 +212,7 @@
     height: 38px;
     overflow: hidden;
     position: relative;
-    padding-left: 140px; /* Tilaa kiinnitetylle otsikolle vasemmalla */
+    padding-left: 140px;
   }
   .ticker-row:last-child {
     border-bottom: none;
@@ -266,7 +266,7 @@
 
   @keyframes ticker-scroll {
     0% { transform: translateX(0); }
-    100% { transform: translateX(-33.333%); } /* Tasainen jatkuva silmukka monistetun sisällön kanssa */
+    100% { transform: translateX(-33.333%); }
   }
 
   /* ---------- ticker view ---------- */
@@ -501,12 +501,14 @@
   <span data-fi>WIRE poistaa tarkoituksella tekijätiedot ja arvojärjestyksen — kaikki otsikot saapuvat samankokoisina. Lähdetunnisteet näkyvät pienellä avoimuuden vuoksi.</span>
 </footer>
 
+<!-- Corsfix SDK mahdollistaa ilmaisen käytön myös julkaistulla sivustolla (esim. GitHub Pages) -->
+<script src="https://unpkg.com/corsfix"></script>
 <script>
 (function(){
   "use strict";
 
   const DEFAULT_SOURCES = [
-    // --- Markkina- ja talousuutiset (Uudet lähteet) ---
+    // --- Markkina- ja talousuutiset ---
     { name:"Investing.com Commodities", url:"https://www.investing.com/rss/news_11.rss" },
     { name:"Yahoo Finance Markets", url:"https://finance.yahoo.com/news/rssindex" },
     { name:"CNN Business Markets", url:"http://rss.cnn.com/rss/money_latest.rss" },
@@ -549,12 +551,40 @@
     { name:"MercoPress", url:"https://en.mercopress.com/rss/" }
   ];
 
+  // Corsfix-välityspalvelin varavaihtoehtona, jos SDK ei ole ladattuna
   const CORS_PROXIES = [
-    url => "https://api.allorigins.win/raw?url=" + encodeURIComponent(url),
-    url => "https://corsproxy.io/?url=" + encodeURIComponent(url),
-    url => "https://thingproxy.freeboard.io/fetch/" + url
+    url => "https://proxy.corsfix.com/?" + url
   ];
   const STORAGE_KEY = "wire_equal_signal_v1";
+
+  // Rajoitetaan samanaikaisten proxy-pyyntöjen määrä enintään kolmeen
+  const MAX_CONCURRENT_PROXY = 3;
+  let activeProxyRequests = 0;
+  const proxyWaitQueue = [];
+
+  function withProxySlot(fn){
+    return new Promise((resolve, reject) => {
+      const run = () => {
+        activeProxyRequests++;
+        Promise.resolve()
+          .then(fn)
+          .then(resolve, reject)
+          .finally(() => {
+            activeProxyRequests--;
+            if (proxyWaitQueue.length > 0) {
+              const next = proxyWaitQueue.shift();
+              next();
+            }
+          });
+      };
+
+      if (activeProxyRequests < MAX_CONCURRENT_PROXY) {
+        run();
+      } else {
+        proxyWaitQueue.push(run);
+      }
+    });
+  }
 
   let sources = [];
   let headlines = []; // master-lista: {originalTitle, sourceLang, link, sourceName, titleEn, titleFi}
@@ -594,33 +624,29 @@
   let currenciesData = [];
   let stocksData = [];
 
-  // Hakee kurssitiedon Yahoo Finance -rajapinnasta CORS-proxyjen kautta
+  // Hakee kurssitiedon Yahoo Finance -rajapinnasta Corsfixin kautta (rajoitettuna)
   async function fetchFinancialQuote(symbolObj) {
     const symbol = symbolObj.symbol;
     const targetUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${symbol}`;
-    
-    for (const buildUrl of CORS_PROXIES) {
-      try {
-        const resp = await fetchWithTimeout(buildUrl(targetUrl), 8000);
-        if (!resp.ok) continue;
-        const text = await resp.text();
-        const data = JSON.parse(text);
-        const meta = data?.chart?.result?.[0]?.meta;
-        if (meta) {
-          const currentPrice = meta.regularMarketPrice;
-          const prevClose = meta.chartPreviousClose;
-          if (currentPrice !== undefined && prevClose !== undefined) {
-            const changePercent = ((currentPrice - prevClose) / prevClose) * 100;
-            return {
-              ...symbolObj,
-              price: currentPrice,
-              change: changePercent
-            };
-          }
+
+    try {
+      const text = await fetchViaProxies(targetUrl, 8000);
+      const data = JSON.parse(text);
+      const meta = data?.chart?.result?.[0]?.meta;
+      if (meta) {
+        const currentPrice = meta.regularMarketPrice;
+        const prevClose = meta.chartPreviousClose;
+        if (currentPrice !== undefined && prevClose !== undefined) {
+          const changePercent = ((currentPrice - prevClose) / prevClose) * 100;
+          return {
+            ...symbolObj,
+            price: currentPrice,
+            change: changePercent
+          };
         }
-      } catch (e) {
-        continue;
       }
+    } catch (e) {
+      // Epäonnistumisessa palautetaan tyhjä arvo
     }
     return { ...symbolObj, price: null, change: null };
   }
@@ -687,7 +713,7 @@
   // ---------- Käännösjono (Translation Queue) ----------
   const translationQueue = [];
   let activeTranslations = 0;
-  const MAX_CONCURRENT_TRANSLATIONS = 3; // Suoritetaan enintään 3 pyyntöä samanaikaisesti suojellaksemme API:a
+  const MAX_CONCURRENT_TRANSLATIONS = 3;
 
   function processTranslationQueue() {
     while (activeTranslations < MAX_CONCURRENT_TRANSLATIONS && translationQueue.length > 0) {
@@ -707,7 +733,7 @@
     processTranslationQueue();
   }
 
-  // Aputoiminto HTML-entiteettien muuntamiseksi tekstiksi (esim. &quot; -> ")
+  // Aputoiminto HTML-entiteettien muuntamiseksi tekstiksi
   function decodeHtml(html) {
     const txt = document.createElement("textarea");
     txt.innerHTML = html;
@@ -731,7 +757,6 @@
       return;
     }
     
-    // Pehmeä häivytys ennen tekstin vaihtoa
     link.style.opacity = '0';
     src.style.opacity = '0';
     
@@ -759,7 +784,7 @@
           currentTickerIndex = (currentTickerIndex + 1) % shuffledHeadlines.length;
           updateTicker();
         }
-      }, 6000); // 6 sekunnin välein
+      }, 6000);
     } else {
       document.getElementById('tickerContainer').style.display = 'none';
     }
@@ -775,7 +800,6 @@
   // ---------- date/time ----------
   function renderDate(){
     const now = new Date();
-    // Valitaan maa-asetus kielen mukaan
     const locale = lang === 'fi' ? 'fi-FI' : 'en-US';
     const dayOpts = { weekday:'long' };
     const dateOpts = { year:'numeric', month:'long', day:'numeric' };
@@ -788,15 +812,15 @@
   let lang = 'en';
   function setLang(l){
     lang = l;
-    translationQueue.length = 0; // Tyhjennetään käännösjono, ettei vanhoja pyyntöjä käännetä turhaan taustalla
+    translationQueue.length = 0;
     document.body.classList.toggle('lang-fi', l === 'fi');
     document.getElementById('langBtn').textContent = l === 'en' ? '🇬🇧' : '🇫🇮';
     document.getElementById('langBtn').title = l === 'en' ? 'Vaihda suomeksi' : 'Switch to English';
     
-    renderDate();      // LISÄTTY: Päivitetään päivämäärä heti uudelle kielelle
-    renderHeadlines(); // Päivitetään uutiset vastaamaan uutta kieltä
-    updateTicker();    // Päivitetään myös nosto-otsikko heti oikealle kielelle
-    renderAllTickers(); // Päivitetään pörssirullat heti uudelle kielelle ja oikeille desimaalimuodoille
+    renderDate();
+    renderHeadlines();
+    updateTicker();
+    renderAllTickers();
   }
   document.getElementById('langBtn').addEventListener('click', () => setLang(lang === 'en' ? 'fi' : 'en'));
 
@@ -813,7 +837,6 @@
   // ---------- MyMemory translation ----------
   async function translateText(text, sourceLang, targetLang){
     try{
-      // Lisätään vapaaehtoinen "de"-sähköpostiosoite nostamaan ilmaisen päiväkiintiön 5k merkistä -> 50k merkkiin
       const email = "anonymous.equalnews@gmail.com";
       const resp = await fetch(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${sourceLang}|${targetLang}&de=${email}`);
       if(!resp.ok) throw new Error('translate fail');
@@ -830,11 +853,10 @@
       }
       throw new Error('no translation');
     }catch(e){
-      return text; // fallback: palautetaan alkuperäinen
+      return text;
     }
   }
 
-  // Tunnistetaan suomalaiset uutislähteet nimen tai verkko-osoitteen perusteella
   function guessLangFromSource(name, url){
     const combined = (name + " " + (url || "")).toLowerCase();
     if(/yle|suomi|uutis|uutiset|iltalehti|hs\.fi|mtv|sanomat|paivapost|\.fi/i.test(combined)) return 'fi';
@@ -853,11 +875,9 @@
     }
   }
 
-  // Hakee käännöksen taustalla ja päivittää elementin heti kun se valmistuu
   async function translateAndTriggerUpdate(headline, targetLang, idx) {
     const sourceLang = headline.sourceLang;
     
-    // Jos uutinen on jo kohdekielellä, ei käännetä turhaan
     if (sourceLang === targetLang) {
       if (targetLang === 'en') headline.titleEn = headline.originalTitle;
       if (targetLang === 'fi') headline.titleFi = headline.originalTitle;
@@ -877,14 +897,12 @@
         headline.titleFi = translated;
       }
       
-      // Päivitetään teksti vain jos käyttäjä on yhä samassa kielitilassa ja kortti on yhä sivulla
       if (lang === targetLang) {
         const el = document.querySelector(`a[data-id="${idx}"]`);
         if (el) {
           el.textContent = translated;
         }
         
-        // Jos juuri käännetty uutinen on tällä hetkellä nosto-osiossa, päivitetään sekin lennosta
         if (shuffledHeadlines[currentTickerIndex] === headline) {
           const tickerLink = document.getElementById('tickerLink');
           if (tickerLink) {
@@ -893,7 +911,7 @@
         }
       }
     } catch (e) {
-      // Epäonnistuessa pidetään näkyvissä oleva alkuperäinen otsikko
+      // Epäonnistuessa pidetään alkuperäinen otsikko
     }
   }
 
@@ -925,21 +943,21 @@
       a.href = h.link || '#';
       a.target = '_blank';
       a.rel = 'noopener noreferrer';
-      a.setAttribute('data-id', idx); // Tärkeä: ID-pohjainen tunnistus
+      a.setAttribute('data-id', idx);
       
       let titleToShow = "";
       if (lang === 'en') {
         if (h.titleEn) {
           titleToShow = h.titleEn;
         } else {
-          titleToShow = h.originalTitle; // fallback
+          titleToShow = h.originalTitle;
           enqueueTranslation(h, 'en', idx);
         }
-      } else { // lang === 'fi'
+      } else {
         if (h.titleFi) {
           titleToShow = h.titleFi;
         } else {
-          titleToShow = h.originalTitle; // fallback
+          titleToShow = h.originalTitle;
           enqueueTranslation(h, 'fi', idx);
         }
       }
@@ -974,32 +992,44 @@
     }).filter(i => i.title);
   }
 
-  function fetchWithTimeout(url, ms){
+  async function proxyFetch(targetUrl, ms){
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), ms);
-    return fetch(url, { signal: controller.signal }).finally(() => clearTimeout(timer));
+    try {
+      // Käytetään ensisijaisesti Corsfix SDK:ta (toimii sekä localhostissa että GitHub Pagesissa)
+      if (window.corsfix && typeof window.corsfix.fetch === 'function') {
+        return await window.corsfix.fetch(targetUrl, { signal: controller.signal });
+      }
+      // Varavaihtoehtona suora proxy-osoite
+      let lastErr = null;
+      for (const buildUrl of CORS_PROXIES) {
+        try {
+          const resp = await fetch(buildUrl(targetUrl), { signal: controller.signal });
+          if (resp.ok) return resp;
+          lastErr = new Error('bad status ' + resp.status);
+        } catch (e) {
+          lastErr = e;
+        }
+      }
+      throw lastErr || new Error('all proxies failed');
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
-  async function fetchViaProxies(targetUrl){
-    let lastErr = null;
-    for(const buildUrl of CORS_PROXIES){
-      try{
-        const resp = await fetchWithTimeout(buildUrl(targetUrl), 9000);
-        if(!resp.ok) throw new Error('bad status ' + resp.status);
-        const text = await resp.text();
-        if(!text || text.length < 20) throw new Error('empty response');
-        return text;
-      }catch(e){
-        lastErr = e;
-        continue; // try next proxy
-      }
-    }
-    throw lastErr || new Error('all proxies failed');
+  async function fetchViaProxies(targetUrl, timeoutMs = 9000){
+    return withProxySlot(async () => {
+      const resp = await proxyFetch(targetUrl, timeoutMs);
+      if(!resp.ok) throw new Error('bad status ' + resp.status);
+      const text = await resp.text();
+      if(!text || text.length < 20) throw new Error('empty response');
+      return text;
+    });
   }
 
   async function fetchSource(source){
     try{
-      const text = await fetchViaProxies(source.url);
+      const text = await fetchViaProxies(source.url, 9000);
       const items = parseRSS(text);
       if(items.length === 0) throw new Error('no items parsed');
       const sourceLang = guessLangFromSource(source.name, source.url);
@@ -1022,11 +1052,11 @@
   }
 
   async function refreshAll(){
-    translationQueue.length = 0; // Tyhjennetään vanha käännösjono ennen uuden haun aloitusta
+    translationQueue.length = 0;
     renderSkeleton();
     setStatus(lang==='en' ? 'Fetching feeds…' : 'Haetaan syötteitä…');
     
-    // Ladataan uutislähteet ja finanssikurssit rinnakkain
+    // Kaikki pyynnöt jakavat saman MAX_CONCURRENT_PROXY-rajoituksen
     const resultsPromise = Promise.all(sources.map(fetchSource));
     const tickersPromise = loadFinancialTickers();
     
@@ -1034,14 +1064,14 @@
     
     let collected = [];
     let failedCount = 0;
-    results.forEach((r, idx) => {
+    results.forEach((r) => {
       if(r === null){ failedCount++; return; }
       collected = collected.concat(r);
     });
     headlines = collected;
-    shuffledHeadlines = shuffle(headlines); // Sekoitetaan lista kerran latauksen yhteydessä
+    shuffledHeadlines = shuffle(headlines);
     renderHeadlines();
-    startTicker(); // Resetoidaan ja käynnistetään nostokaruselli uudelleen
+    startTicker();
     
     document.getElementById('lastUpdated').textContent =
       (lang==='en' ? 'Updated ' : 'Päivitetty ') + new Date().toLocaleTimeString('en-GB', {hour:'2-digit', minute:'2-digit'});
@@ -1100,10 +1130,10 @@
   });
 
   document.getElementById('shuffleBtn').addEventListener('click', () => {
-    translationQueue.length = 0; // Tyhjennetään jono sekoituksen ajaksi, koska indeksit muuttuvat!
+    translationQueue.length = 0;
     shuffledHeadlines = shuffle(headlines);
     renderHeadlines();
-    startTicker(); // Resetoidaan ja käynnistetään nosto-osio alusta
+    startTicker();
   });
   document.getElementById('refreshBtn').addEventListener('click', refreshAll);
 
